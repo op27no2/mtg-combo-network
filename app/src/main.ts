@@ -1271,35 +1271,39 @@ async function main() {
     document.getElementById('panel-right')!.scrollTop = 0
   }
 
-  /** A card plus every card it shares a combo with. */
-  function neighborhood(cardId: string): string[] {
-    const ids = new Set<string>([cardId])
-    for (const comboId of combosByCard.get(cardId) ?? []) {
-      for (const cid of comboById.get(comboId)?.cards ?? []) ids.add(cid)
-    }
-    return Array.from(ids)
-  }
-
-  /** Zooms the view to the given cards. A few cards alone would zoom in absurdly far, so their combo partners are framed too. */
-  async function frameCards(cardIds: string[]) {
-    const ids = cardIds.length <= 3 ? Array.from(new Set(cardIds.flatMap(neighborhood))) : cardIds
-    const indices = (await graph.getPointIndicesByIds(ids) ?? []).filter(i => Number.isInteger(i) && i >= 0)
-    if (indices.length > 1) {
-      userMoved = true // the user chose this view; don't auto-fit over it
-      graph.fitViewByIndices(indices, 500, 0.2)
-    }
+  /**
+   * Brings a card into view, moving as little as possible: nothing happens when the card is
+   * already visible, otherwise the view slides over to it at the current zoom. The view is
+   * otherwise left to the user; zooming and re-framing on every selection was disorienting.
+   */
+  function revealPoint(index: number) {
+    const positions = graph.getPointPositions()
+    const zoom = graph.getZoomLevel()
+    if (!positions || !zoom || positions.length < index * 2 + 2) return
+    const screen = graph.spaceToScreenPosition([positions[index * 2], positions[index * 2 + 1]])
+    if (!screen) return
+    const stage = container.getBoundingClientRect()
+    // On phones the card pane is a sheet over the bottom of the graph
+    const pane = document.getElementById('panel-right')!.getBoundingClientRect()
+    const coveredFrom = pane.height > 0 && pane.top > stage.top + 1 ? pane.top - stage.top : stage.height
+    const EDGE = 40
+    const TOOLBAR = 64 // the graph toolbar sits over the top edge
+    const [x, y] = screen
+    if (x >= EDGE && x <= stage.width - EDGE && y >= TOOLBAR && y <= coveredFrom - EDGE) return
+    userMoved = true // don't auto-fit over this
+    graph.zoomToPoint(index, 400, zoom, true)
   }
 
   /** Opens a card's details and highlights it (and its combo partners) in the graph. */
   async function focusCard(cardId: string) {
     showCardInfo(cardId)
-    // Opening the card pane resizes the canvas; let that land so the view is framed for the new size
+    // On wide screens opening the card pane resizes the canvas; let that land first
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
     const indices = await graph.getPointIndicesByIds([cardId])
     if (indices && indices.length > 0 && Number.isInteger(indices[0])) {
       graph.selectPoint(indices[0], false, true)
       graph.setFocusedPoint(indices[0])
-      frameCards([cardId])
+      revealPoint(indices[0])
     }
   }
 
@@ -1396,12 +1400,9 @@ async function main() {
       graph.unselectAllPoints()
       return
     }
-    const ids = matches.slice(0, 50).map(m => m.id)
-    const indices = await graph.getPointIndicesByIds(ids)
-    if (indices && indices.length > 0) {
-      graph.selectPoints(indices)
-      frameCards(ids)
-    }
+    // Highlight the matches where they are; the view stays put while typing
+    const indices = await graph.getPointIndicesByIds(matches.slice(0, 50).map(m => m.id))
+    if (indices && indices.length > 0) graph.selectPoints(indices)
   }
 
   searchEl.addEventListener('input', runSearch)
