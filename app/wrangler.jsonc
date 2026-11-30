@@ -1,0 +1,9 @@
+// Cloudflare Workers config: serves the built site (dist/) as static files, no server code.
+// "name" must match the Worker's name in the Cloudflare dashboard or the build fails.
+{
+  "name": "mtg-combo-network",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "./dist"
+  }
+}
