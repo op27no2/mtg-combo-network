@@ -119,6 +119,14 @@ interface Combo {
   description: string
   prerequisites: string
   manaNeeded: string
+  notes?: string
+  /** Pieces that are any card of a kind ("Persist Creature"), not one named card. */
+  requires?: { name: string; quantity: number; query?: string }[]
+}
+
+/** How many cards a combo takes, counting its "any card of a kind" pieces. */
+function pieceCount(combo: Combo): number {
+  return combo.cards.length + (combo.requires ?? []).reduce((sum, r) => sum + r.quantity, 0)
 }
 
 interface ComboData {
@@ -134,6 +142,7 @@ interface LayoutData {
 }
 
 const COMBOS_PER_PAGE = 20
+const MAX_CARDS_FILTER = 10 // top of the "Cards in combo" slider
 
 /**
  * Makes the layout simulation work on GPUs that take GLSL precision literally (ARM Mali, found
@@ -949,7 +958,9 @@ async function main() {
     // Find combos that match card-count filter, card filters, and deck filter
     const validComboIds = new Set<string>()
     for (const combo of data.combos) {
-      if (combo.cards.length < minCards || combo.cards.length > maxCards) continue
+      // The top of the slider means "that many or more", so nothing is hidden with the range wide open
+      const pieces = Math.min(pieceCount(combo), MAX_CARDS_FILTER)
+      if (pieces < minCards || pieces > maxCards) continue
       if (!combo.cards.every(cid => { const c = cardById.get(cid); return c && passesCardFilter(c) })) continue
 
       // Mana activation cost filter (10 = no limit)
@@ -1183,7 +1194,15 @@ async function main() {
         if (cid === selectedId || !c) return `<span class="this-card">${name}</span>`
         return `<button type="button" class="card-link" data-card-id="${esc(cid)}" title="Show ${esc(c.name)}">${name}</button>`
       })
-      .join('<span class="plus">+</span>')
+
+    // "Any card of a kind" pieces sit beside the named cards, linked to the cards that fit
+    const genericPieces = (combo.requires ?? []).map(r => {
+      const label = richText(r.quantity > 1 ? `${r.quantity}× ${r.name}` : r.name)
+      if (!r.query) return `<span class="generic-piece" title="Any card that fits this description">${label}</span>`
+      const search = `https://scryfall.com/search?q=${encodeURIComponent(`(${r.query}) legal:commander`)}`
+      return `<a class="generic-piece" href="${search}" target="_blank" rel="noopener" title="Any card that fits. See the options on Scryfall">${label}</a>`
+    })
+    const pieces = [...cardNames, ...genericPieces].join('<span class="plus">+</span>')
 
     const results = combo.results.map(r => `<li>${esc(r)}</li>`).join('')
 
@@ -1194,10 +1213,11 @@ async function main() {
       const steps = combo.description.split('\n').filter(s => s.trim())
       parts.push(`<div><strong>Steps</strong><ol class="combo-steps">${steps.map(s => `<li>${richText(s)}</li>`).join('')}</ol></div>`)
     }
+    if (combo.notes) parts.push(`<div><strong>Notes</strong>${richText(combo.notes)}</div>`)
     const hasDetails = parts.length > 0
 
     return `<article class="combo-item" style="--combo-color:${identityToColor(combo.colors)}">
-      <div class="combo-cards">${cardNames}</div>
+      <div class="combo-cards">${pieces}</div>
       ${results ? `<ul class="combo-results">${results}</ul>` : ''}
       <div class="combo-meta">
         ${hasDetails ? `<button type="button" class="combo-toggle" aria-expanded="false">Show steps</button>` : '<span></span>'}

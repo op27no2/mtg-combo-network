@@ -1253,6 +1253,21 @@ details.panel-section > summary:hover {
   text-decoration-color: var(--gold);
 }
 
+/* A piece that is any card of a kind ("Persist Creature"), not one named card */
+.generic-piece {
+  font-style: italic;
+  font-weight: 500;
+  color: var(--gold-hi);
+  text-decoration: underline dashed;
+  text-decoration-color: var(--gold);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+a.generic-piece:hover {
+  text-decoration-style: solid;
+}
+
 .combo-results {
   list-style: none;
   margin-top: 8px;

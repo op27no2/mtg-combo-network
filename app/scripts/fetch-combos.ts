@@ -11,14 +11,21 @@
  * Patch the existing data files without refetching every combo (re-runs Scryfall
  * enrichment, fills in missing combo descriptions, re-dedupes). Safe to re-run; it resumes:
  *      npx tsx scripts/fetch-combos.ts --enrich-only
+ *
+ * Re-read only the combo details from Spellbook (prerequisites, generic requirements,
+ * steps, notes) for the combos already in the data. Leaves the cards, the links and the
+ * "updated" date alone, so the graph and its saved layout don't change:
+ *      npx tsx scripts/fetch-combos.ts --details-only
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
 
 const ENRICH_ONLY = process.argv.includes("--enrich-only");
-const DATA_DIR = path.resolve(import.meta.dirname, "../public/data");
+const DETAILS_ONLY = process.argv.includes("--details-only");
+const DATA_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../public/data");
 const GRAPH_PATH = path.join(DATA_DIR, "graph.json");   // cards + links
 const COMBOS_PATH = path.join(DATA_DIR, "combos.json"); // combo details
 
@@ -65,15 +72,33 @@ interface ComboLink {
   comboId: string;
 }
 
+/** A combo piece that is any card of a kind ("Persist Creature"), not one named card. */
+interface Requirement {
+  name: string;
+  quantity: number;
+  query?: string;    // Scryfall search that lists the cards that fit
+}
+
+/** What Spellbook says about how a combo works. */
+interface ComboDetails {
+  description: string;     // step-by-step instructions
+  prerequisites: string;   // one per line: where pieces must start, then Spellbook's own prerequisites
+  manaNeeded: string;      // mana cost to start the combo
+  notes: string;           // Spellbook's extra remarks
+  requires: Requirement[];
+}
+
 interface ComboMeta {
   id: string;
   cards: string[];   // oracle IDs
   colors: string;
   deckCount: number;
   results: string[];
-  description: string;     // step-by-step instructions (from Spellbook)
-  prerequisites: string;   // easy prerequisites text
-  manaNeeded: string;      // mana cost to start the combo
+  description: string;
+  prerequisites: string;
+  manaNeeded: string;
+  notes?: string;            // left out when empty
+  requires?: Requirement[];  // left out when the combo uses named cards only
 }
 
 // -- Shared state --
@@ -85,14 +110,20 @@ const links: ComboLink[] = [];
 // Card IDs confirmed to be real Scryfall oracle IDs (EDHREC's card IDs are not)
 const oracleVerified = new Set<string>();
 
-function addCombo(comboId: string, cardEntries: { id: string; name: string }[], colors: string, deckCount: number, results: string[], description = '', prerequisites = '', manaNeeded = '') {
+function applyDetails(combo: ComboMeta, d: ComboDetails) {
+  combo.description = d.description || combo.description;
+  combo.prerequisites = d.prerequisites;
+  combo.manaNeeded = d.manaNeeded;
+  if (d.notes) combo.notes = d.notes; else delete combo.notes;
+  if (d.requires.length > 0) combo.requires = d.requires; else delete combo.requires;
+}
+
+function addCombo(comboId: string, cardEntries: { id: string; name: string }[], colors: string, deckCount: number, results: string[], details?: ComboDetails) {
   if (combos.has(comboId)) {
     const existing = combos.get(comboId)!;
     if (deckCount > existing.deckCount) existing.deckCount = deckCount;
-    // Backfill description if existing combo lacks it
-    if (!existing.description && description) existing.description = description;
-    if (!existing.prerequisites && prerequisites) existing.prerequisites = prerequisites;
-    if (!existing.manaNeeded && manaNeeded) existing.manaNeeded = manaNeeded;
+    // EDHREC lists the combo without details; Spellbook fills them in
+    if (details) applyDetails(existing, details);
     return;
   }
 
@@ -102,7 +133,9 @@ function addCombo(comboId: string, cardEntries: { id: string; name: string }[], 
     cardIds.push(c.id);
   }
 
-  combos.set(comboId, { id: comboId, cards: cardIds, colors, deckCount, results, description, prerequisites, manaNeeded });
+  const combo: ComboMeta = { id: comboId, cards: cardIds, colors, deckCount, results, description: '', prerequisites: '', manaNeeded: '' };
+  if (details) applyDetails(combo, details);
+  combos.set(comboId, combo);
 
   for (let i = 0; i < cardIds.length; i++) {
     for (let j = i + 1; j < cardIds.length; j++) {
@@ -174,6 +207,73 @@ async function fetchEDHREC() {
 
 // -- Commander Spellbook API --
 
+const ZONE_TEXT: Record<string, string> = {
+  B: "on the battlefield", H: "in hand", G: "in your graveyard",
+  E: "in exile", L: "in your library", C: "in the command zone",
+};
+const ZONE_STATE_FIELD: Record<string, string> = {
+  B: "battlefieldCardState", G: "graveyardCardState", E: "exileCardState", L: "libraryCardState",
+};
+
+/**
+ * Where a combo piece has to start, e.g. "in hand or in your graveyard". Null for the
+ * usual case (on the battlefield, nothing special), which isn't worth a line.
+ */
+function placement(piece: any): string | null {
+  const zones: string[] = piece.zoneLocations ?? [];
+  const where = zones.map((z) => {
+    const zone = ZONE_TEXT[z] ?? "";
+    const state = String(piece[ZONE_STATE_FIELD[z]] ?? "").trim();
+    if (!state) return zone;
+    // Some states already name the zone ("exiled by Myr Welder", "on top of your library")
+    if (/^(exiled|on top of)\b/i.test(state)) return state[0].toLowerCase() + state.slice(1);
+    return zone ? `${zone}, ${state}` : state;
+  }).filter(Boolean);
+  if (!piece.mustBeCommander && where.length === 1 && where[0] === ZONE_TEXT.B) return null;
+  const text = where.join(" or ");
+  if (!piece.mustBeCommander) return text || null;
+  return text ? `${text} (as your commander)` : "as your commander";
+}
+
+function listNames(names: string[]): string {
+  return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+/** Pulls the combo details out of a Spellbook variant (a list entry and a single lookup look the same). */
+function spellbookDetails(v: any): ComboDetails {
+  // Pieces that start in the same place share a line: "Brain Freeze and Twincast in hand."
+  const startsAt = new Map<string, string[]>();
+  for (const piece of [...(v.uses ?? []), ...(v.requires ?? [])]) {
+    const where = placement(piece);
+    const name = piece.card?.name ?? piece.template?.name;
+    if (!where || !name) continue;
+    const label = piece.quantity > 1 ? `${piece.quantity}× ${name}` : name;
+    if (!startsAt.has(where)) startsAt.set(where, []);
+    startsAt.get(where)!.push(label);
+  }
+  const lines = Array.from(startsAt, ([where, names]) => `${listNames(names)} ${where}.`);
+  // Spellbook keeps its own prerequisites in two fields; the old script only read the first
+  for (const text of [v.easyPrerequisites, v.notablePrerequisites]) {
+    if (typeof text === "string" && text.trim()) lines.push(text.trim());
+  }
+
+  const requires: Requirement[] = (v.requires ?? [])
+    .filter((r: any) => r.template?.name)
+    .map((r: any) => {
+      const req: Requirement = { name: r.template.name, quantity: r.quantity ?? 1 };
+      if (r.template.scryfallQuery) req.query = r.template.scryfallQuery;
+      return req;
+    });
+
+  return {
+    description: v.description ?? "",
+    prerequisites: lines.join("\n"),
+    manaNeeded: v.manaNeeded ?? "",
+    notes: (v.notes ?? "").trim(),
+    requires,
+  };
+}
+
 async function fetchSpellbook() {
   console.log("\n=== Fetching from Commander Spellbook API ===");
   const LIMIT = 100; // Spellbook caps page size at 100
@@ -201,9 +301,7 @@ async function fetchSpellbook() {
           v.identity ?? "",
           v.popularity ?? 0,
           (v.produces ?? []).map((p: any) => p.feature?.name).filter(Boolean),
-          v.description ?? '',
-          v.easyPrerequisites ?? '',
-          v.manaNeeded ?? '',
+          spellbookDetails(v),
         );
       }
 
@@ -408,11 +506,7 @@ async function enrichWithSpellbook() {
       console.error(`  HTTP ${res.status} on ${combo.id} after retries, stopping. Re-run with --enrich-only later to resume.`);
       break;
     }
-    const data = await res.json();
-    if (data.description) combo.description = data.description;
-    if (data.manaNeeded) combo.manaNeeded = data.manaNeeded;
-    const prereqs = [data.easyPrerequisites, data.notablePrerequisites].filter(Boolean).join(" ");
-    if (prereqs) combo.prerequisites = prereqs;
+    applyDetails(combo, spellbookDetails(await res.json()));
     enriched++;
 
     if ((i + 1) % 50 === 0) console.log(`  Progress: ${i + 1}/${toEnrich.length} (${enriched} enriched, ${notFound} not found)`);
@@ -421,9 +515,60 @@ async function enrichWithSpellbook() {
   console.log(`  Spellbook enrichment done: ${enriched} enriched, ${notFound} not found, ${toEnrich.length - enriched - notFound} skipped`);
 }
 
-// -- Load previous output (for --enrich-only) --
+// -- Refresh combo details only (--details-only) --
 
-function loadExisting() {
+async function refreshDetails() {
+  console.log("\n=== Refreshing combo details from Commander Spellbook ===");
+  const LIMIT = 100;
+  const seen = new Set<string>();
+  let url: string | null = `https://backend.commanderspellbook.com/variants/?limit=${LIMIT}&offset=0&status=OK`;
+  let page = 0;
+
+  // The list is sorted by popularity, so our combos sit in the first couple hundred pages
+  while (url && seen.size < combos.size) {
+    const res = await fetchWithRetry(url);
+    if (!res.ok) { console.error(`  HTTP ${res.status} on page ${page}, stopping the list pass`); break; }
+    const data = await res.json();
+    const results = data.results ?? [];
+    for (const v of results) {
+      const combo = combos.get(v.id);
+      if (!combo) continue;
+      applyDetails(combo, spellbookDetails(v));
+      seen.add(v.id);
+    }
+    page++;
+    if (page % 10 === 0) console.log(`  Page ${page}: ${seen.size}/${combos.size} combos refreshed`);
+    if (results.length > 0 && results.every((v: any) => (v.popularity ?? 0) < MIN_SPELLBOOK_DECKS)) break;
+    url = data.next;
+    await sleep(100);
+  }
+  console.log(`  List pass done: ${seen.size}/${combos.size} combos refreshed`);
+
+  // Whatever the list didn't reach (unpopular combos that came from EDHREC) is looked up one at a time
+  const rest = Array.from(combos.values()).filter((c) => !seen.has(c.id));
+  let refreshed = 0;
+  let notFound = 0;
+  for (let i = 0; i < rest.length; i++) {
+    let res: Response;
+    try {
+      res = await fetchWithRetry(`https://backend.commanderspellbook.com/variants/${rest[i].id}/`, 5, 15000);
+    } catch (e) {
+      console.error(`  Network error on ${rest[i].id}, stopping: ${e}`);
+      break;
+    }
+    if (res.status === 404) { notFound++; continue; }
+    if (!res.ok) { console.error(`  HTTP ${res.status} on ${rest[i].id} after retries, stopping`); break; }
+    applyDetails(rest[i], spellbookDetails(await res.json()));
+    refreshed++;
+    if ((i + 1) % 50 === 0) console.log(`  Single lookups: ${i + 1}/${rest.length}`);
+    await sleep(400);
+  }
+  console.log(`  Single lookups done: ${refreshed} refreshed, ${notFound} no longer on Spellbook, ${rest.length - refreshed - notFound} left as they were`);
+}
+
+// -- Load previous output (for --enrich-only and --details-only) --
+
+function loadExisting(): string {
   console.log(`=== Loading existing data from ${DATA_DIR} ===`);
   const prevGraph = JSON.parse(fs.readFileSync(GRAPH_PATH, "utf8"));
   const prevCombos = JSON.parse(fs.readFileSync(COMBOS_PATH, "utf8"));
@@ -431,11 +576,24 @@ function loadExisting() {
   for (const c of prevCombos.combos) combos.set(c.id, c);
   // Links are rebuilt from combos in deduplicateByName()
   console.log(`  ${cards.size} cards, ${combos.size} combos`);
+  return prevCombos.generatedAt;
 }
 
 // -- Main --
 
 async function main() {
+  if (DETAILS_ONLY) {
+    // Only combos.json changes, and it keeps its date so it still matches graph.json
+    const generatedAt = loadExisting();
+    await refreshDetails();
+    const list = Array.from(combos.values());
+    fs.writeFileSync(COMBOS_PATH + ".tmp", JSON.stringify({ generatedAt, combos: list }));
+    fs.renameSync(COMBOS_PATH + ".tmp", COMBOS_PATH);
+    console.log(`\n${list.filter(c => c.requires).length} combos with a generic requirement, ${list.filter(c => c.prerequisites).length} with prerequisites, ${list.filter(c => c.notes).length} with notes`);
+    console.log(`Written to ${COMBOS_PATH}`);
+    return;
+  }
+
   if (ENRICH_ONLY) {
     loadExisting();
   } else {
